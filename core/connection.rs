@@ -18,9 +18,8 @@ use crate::Page;
 use crate::{
     ast, function,
     io::{MemoryIO, IO},
-    parse_schema_rows,
     progress::{ProgressHandler, ProgressHandlerCallback},
-    refresh_analyze_stats, translate,
+    translate,
     translate::collate::CollationSeq,
     util::IOExt,
     vdbe, AllViewsTxState, AtomicCipherMode, AtomicSyncMode, AtomicTempStore, BusyHandler,
@@ -153,6 +152,45 @@ impl Drop for SchemaReparseGuard {
             .schema_reparse_in_progress
             .store(false, Ordering::SeqCst);
     }
+}
+
+/// Re-entrant state for [`Connection::reparse_schema`] /
+/// [`Connection::reparse_schema_with_cookie`]. `Start` is the fresh state
+/// (cookie not yet read / schema build not yet begun); `Building` carries the
+/// half-built schema, captured table-valued functions, the held reparse guard,
+/// and the current sub-phase across IO yields.
+#[derive(Default)]
+pub enum ReparseSchemaState {
+    #[default]
+    Start,
+    Building(Box<ReparseSchemaInner>),
+}
+
+pub struct ReparseSchemaInner {
+    /// Held for the whole reparse so a concurrent reparse on this connection
+    /// trips the recursion assert. Dropped when the schema is finalized.
+    _guard: SchemaReparseGuard,
+    fresh: Schema,
+    /// Built-in table-valued functions captured from the old schema; rehydrated
+    /// after the sqlite_schema scan since they don't survive re-parsing.
+    tvfs: Vec<Arc<crate::vtab::VirtualTable>>,
+    phase: ReparsePhase,
+}
+
+enum ReparsePhase {
+    /// Scanning `SELECT * FROM sqlite_schema` into `fresh`.
+    ParseSchema {
+        parse: Box<crate::util::ParseSchemaRowsState>,
+    },
+    /// Loading custom type definitions from the internal types table.
+    LoadTypes {
+        stmt: Box<Statement>,
+        type_rows: Vec<String>,
+    },
+    /// Best-effort ANALYZE-stats refresh before finalizing.
+    RefreshStats {
+        stats: crate::stats::RefreshAnalyzeStatsState,
+    },
 }
 
 /// Database connection handle.
@@ -965,14 +1003,56 @@ impl Connection {
         Ok(())
     }
 
+    /// Blocking shim: drives [`Self::reparse_schema_nonblock`] to completion.
+    /// Retained for the many synchronous callers (statement reprepare, attach,
+    /// extension load, vacuum). The genuinely non-blocking callers (MVCC
+    /// bootstrap, the open-db state machine) drive `*_nonblock` directly.
     pub(crate) fn reparse_schema(self: &Arc<Connection>) -> Result<()> {
-        // read cookie before consuming statement program - otherwise we can end up reading cookie with closed transaction state
-        let cookie = self.read_current_schema_cookie()?;
-        self.reparse_schema_with_cookie(cookie)
+        let io = self.pager.load().io.clone();
+        let mut state = ReparseSchemaState::default();
+        io.block(|| self.reparse_schema_nonblock(&mut state))
     }
 
+    /// Non-blocking schema reparse. Reads the current schema cookie, then drives
+    /// the schema rebuild via the shared [`ReparseSchemaState`].
+    pub(crate) fn reparse_schema_nonblock(
+        self: &Arc<Connection>,
+        state: &mut ReparseSchemaState,
+    ) -> Result<crate::types::IOResult<()>> {
+        use crate::types::IOResult;
+        if matches!(state, ReparseSchemaState::Start) {
+            // read cookie before consuming statement program - otherwise we can
+            // end up reading cookie with closed transaction state
+            let cookie = crate::return_if_io!(self.read_current_schema_cookie_nonblock());
+            *state = ReparseSchemaState::Building(Box::new(self.init_reparse_building(cookie)?));
+        }
+        self.drive_reparse_building(state)
+    }
+
+    /// Blocking shim for callers that already hold the cookie.
     pub(crate) fn reparse_schema_with_cookie(self: &Arc<Connection>, cookie: u32) -> Result<()> {
-        let _reparse_guard = self.schema_reparse_guard();
+        let io = self.pager.load().io.clone();
+        let mut state = ReparseSchemaState::default();
+        io.block(|| self.reparse_schema_with_cookie_nonblock(cookie, &mut state))
+    }
+
+    /// Non-blocking reparse starting from a known cookie.
+    pub(crate) fn reparse_schema_with_cookie_nonblock(
+        self: &Arc<Connection>,
+        cookie: u32,
+        state: &mut ReparseSchemaState,
+    ) -> Result<crate::types::IOResult<()>> {
+        if matches!(state, ReparseSchemaState::Start) {
+            *state = ReparseSchemaState::Building(Box::new(self.init_reparse_building(cookie)?));
+        }
+        self.drive_reparse_building(state)
+    }
+
+    /// Synchronous setup shared by the reparse entry points: install the cookie,
+    /// build a fresh schema, capture table-valued functions, install the empty
+    /// schema (the reprepare hack), and prepare the sqlite_schema scan.
+    fn init_reparse_building(self: &Arc<Connection>, cookie: u32) -> Result<ReparseSchemaInner> {
+        let guard = self.schema_reparse_guard();
         self.pager.load().set_schema_cookie(Some(cookie));
         // create fresh schema as some objects can be deleted
         let mut fresh = Schema::with_options(self.experimental_custom_types_enabled())?;
@@ -982,7 +1062,7 @@ impl Connection {
         // Capture built-in table-valued functions (e.g. generate_series, json_each)
         // before dropping the old schema. These are registered programmatically and
         // don't survive re-parsing from sqlite_schema alone.
-        let table_valued_functions: Vec<_> = self
+        let tvfs: Vec<Arc<crate::vtab::VirtualTable>> = self
             .schema
             .read()
             .tables
@@ -1014,66 +1094,127 @@ impl Connection {
         } else {
             self.get_mv_tx()
         };
-        // Resolver so attached-db qualifiers in temp triggers can be
-        // mapped to their actual index on this connection (Phase 1.4c).
-        let attached_resolver = |name: &str| -> Option<usize> {
-            self.attached_databases
-                .read()
-                .get_database_by_name(&crate::util::normalize_ident(name))
-                .map(|(idx, _)| idx)
-        };
-        // TODO: This function below is synchronous, make it async
-        parse_schema_rows(
-            stmt,
-            &mut fresh,
-            &self.syms.read(),
-            mv_tx,
-            &attached_resolver,
-        )?;
+        Ok(ReparseSchemaInner {
+            _guard: guard,
+            fresh,
+            tvfs,
+            phase: ReparsePhase::ParseSchema {
+                parse: Box::new(crate::util::ParseSchemaRowsState::new(stmt, mv_tx)),
+            },
+        })
+    }
 
-        // Rehydrate built-in table-valued functions that were captured above.
-        for vtab in &table_valued_functions {
-            let normalized = crate::util::normalize_ident(&vtab.name);
-            fresh
-                .tables
-                .entry(normalized)
-                .or_insert_with(|| Arc::new(crate::schema::Table::Virtual(vtab.clone())));
-        }
+    /// Drive the schema-rebuild phases held in `state` (must be `Building`).
+    /// Yields IO; on completion installs the finished schema and resets `state`.
+    fn drive_reparse_building(
+        self: &Arc<Connection>,
+        state: &mut ReparseSchemaState,
+    ) -> Result<crate::types::IOResult<()>> {
+        use crate::types::IOResult;
+        loop {
+            let ReparseSchemaState::Building(inner) = state else {
+                unreachable!("drive_reparse_building requires Building state");
+            };
+            match &mut inner.phase {
+                ReparsePhase::ParseSchema { parse } => {
+                    // Resolver so attached-db qualifiers in temp triggers can be
+                    // mapped to their actual index on this connection.
+                    let attached_resolver = |name: &str| -> Option<usize> {
+                        self.attached_databases
+                            .read()
+                            .get_database_by_name(&crate::util::normalize_ident(name))
+                            .map(|(idx, _)| idx)
+                    };
+                    crate::return_if_io!(crate::util::parse_schema_rows(
+                        parse,
+                        &mut inner.fresh,
+                        &self.syms.read(),
+                        &attached_resolver,
+                    ));
 
-        // Load custom types from __turso_internal_types if the table exists
-        // and custom types are enabled. Type loading errors are non-fatal: we log
-        // warnings and continue with whatever types loaded successfully.
-        if self.experimental_custom_types_enabled()
-            && fresh
-                .tables
-                .contains_key(crate::schema::TURSO_TYPES_TABLE_NAME)
-        {
-            // Temporarily install the schema so we can prepare a query against it
-            self.with_schema_mut(|schema| {
-                *schema = fresh.clone();
-            });
-            let load_result: Result<()> = (|| {
-                let type_sqls = self.query_stored_type_definitions()?;
-                fresh.load_type_definitions(&type_sqls)?;
-                Ok(())
-            })();
-            if let Err(e) = load_result {
-                tracing::warn!("Failed to load custom types: {}", e);
+                    // Rehydrate built-in table-valued functions captured at init.
+                    for vtab in &inner.tvfs {
+                        let normalized = crate::util::normalize_ident(&vtab.name);
+                        inner.fresh.tables.entry(normalized).or_insert_with(|| {
+                            Arc::new(crate::schema::Table::Virtual(vtab.clone()))
+                        });
+                    }
+
+                    // Decide whether to load custom types next.
+                    if self.experimental_custom_types_enabled()
+                        && inner
+                            .fresh
+                            .tables
+                            .contains_key(crate::schema::TURSO_TYPES_TABLE_NAME)
+                    {
+                        // Temporarily install the schema so we can query against it.
+                        self.with_schema_mut(|schema| {
+                            *schema = inner.fresh.clone();
+                        });
+                        let stmt = self.prepare_internal(format!(
+                            "SELECT name, sql FROM {}",
+                            crate::schema::TURSO_TYPES_TABLE_NAME
+                        ))?;
+                        inner.phase = ReparsePhase::LoadTypes {
+                            stmt: Box::new(stmt),
+                            type_rows: Vec::new(),
+                        };
+                    } else {
+                        inner.phase = ReparsePhase::RefreshStats {
+                            stats: Default::default(),
+                        };
+                    }
+                }
+                ReparsePhase::LoadTypes { stmt, type_rows } => {
+                    // Type loading is best-effort: log and continue on error.
+                    let scan = (|| -> Result<IOResult<()>> {
+                        crate::return_if_io!(stmt.run_with_row_callback_nonblock(|row| {
+                            type_rows.push(row.get::<&str>(1)?.to_string());
+                            Ok(())
+                        }));
+                        Ok(IOResult::Done(()))
+                    })();
+                    match scan {
+                        Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
+                        Ok(IOResult::Done(())) => {
+                            let type_rows = std::mem::take(type_rows);
+                            if let Err(e) = inner.fresh.load_type_definitions(&type_rows) {
+                                tracing::warn!("Failed to load custom types: {}", e);
+                            }
+                            inner.phase = ReparsePhase::RefreshStats {
+                                stats: Default::default(),
+                            };
+                        }
+                        Err(e) => {
+                            tracing::warn!("Failed to load custom types: {}", e);
+                            inner.phase = ReparsePhase::RefreshStats {
+                                stats: Default::default(),
+                            };
+                        }
+                    }
+                }
+                ReparsePhase::RefreshStats { stats } => {
+                    // Best-effort load stats if sqlite_stat1 is present.
+                    crate::return_if_io!(crate::stats::refresh_analyze_stats_nonblock(self, stats));
+
+                    // Finalize: install the rebuilt schema. Take ownership so the
+                    // guard drops and `state` is reusable.
+                    let ReparseSchemaState::Building(inner) = std::mem::take(state) else {
+                        unreachable!("state is Building");
+                    };
+                    let fresh = inner.fresh;
+                    tracing::debug!(
+                        "reparse_schema: schema_version={}, tables={:?}",
+                        fresh.schema_version,
+                        fresh.tables.keys()
+                    );
+                    self.with_schema_mut(|schema| {
+                        *schema = fresh;
+                    });
+                    return Ok(IOResult::Done(()));
+                }
             }
         }
-
-        // Best-effort load stats if sqlite_stat1 is present and DB is initialized.
-        refresh_analyze_stats(self);
-
-        tracing::debug!(
-            "reparse_schema: schema_version={}, tables={:?}",
-            fresh.schema_version,
-            fresh.tables.keys()
-        );
-        self.with_schema_mut(|schema| {
-            *schema = fresh;
-        });
-        Result::Ok(())
     }
 
     pub(crate) fn read_current_schema_cookie(&self) -> Result<u32> {
@@ -1086,6 +1227,25 @@ impl Connection {
                 .io
                 .block(|| pager.with_header(|header| header.schema_cookie))
                 .map(|cookie| cookie.get())
+        }
+    }
+
+    /// Non-blocking variant of [`Self::read_current_schema_cookie`]. The MVCC
+    /// path reads an in-memory header (never yields); the pager path may yield
+    /// while reading page 1. Idempotent across re-entry.
+    pub(crate) fn read_current_schema_cookie_nonblock(
+        &self,
+    ) -> Result<crate::types::IOResult<u32>> {
+        use crate::types::IOResult;
+        if let Some(mv_store) = self.mv_store().as_ref() {
+            let tx_id = self.get_mv_tx_id();
+            let cookie =
+                mv_store.with_header(|header| header.schema_cookie.get(), tx_id.as_ref())?;
+            Ok(crate::types::IOResult::Done(cookie))
+        } else {
+            let pager = self.pager.load();
+            let cookie = crate::return_if_io!(pager.with_header(|header| header.schema_cookie));
+            Ok(crate::types::IOResult::Done(cookie.get()))
         }
     }
 
